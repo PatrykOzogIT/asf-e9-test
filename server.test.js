@@ -79,11 +79,12 @@ test('żądanie GET // nie przerywa serwera i zwraca 404 text/plain', async () =
   });
 });
 
-test('/health zwraca ok', async () => {
+test('/health zwraca JSON ze statusem i commitem', async () => {
   await withServer('abc123', async (base) => {
     const res = await fetch(`${base}/health`);
     assert.strictEqual(res.status, 200);
-    assert.strictEqual(await res.text(), 'ok');
+    assert.ok(res.headers.get('content-type').includes('application/json'));
+    assert.deepStrictEqual(await res.json(), { status: 'ok', commit: 'abc123' });
   });
 });
 
