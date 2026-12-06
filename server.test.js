@@ -63,7 +63,7 @@ test('domyślny commit to "unknown" bez APP_COMMIT', async () => {
   }
 });
 
-test('żądanie GET // nie przerywa serwera i zwraca text/plain', async () => {
+test('żądanie GET // nie przerywa serwera i zwraca 404 text/plain', async () => {
   await withServer('abc123', async (base) => {
     const { port } = new URL(base);
     const res = await new Promise((resolve, reject) => {
@@ -73,9 +73,9 @@ test('żądanie GET // nie przerywa serwera i zwraca text/plain', async () => {
         r.on('end', () => resolve({ status: r.statusCode, type: r.headers['content-type'], data }));
       }).on('error', reject);
     });
-    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.status, 404);
     assert.strictEqual(res.type, 'text/plain; charset=utf-8');
-    assert.strictEqual(res.data, 'ASF E9 test app, commit abc123\n');
+    assert.strictEqual(res.data, 'Not Found');
   });
 });
 
@@ -97,11 +97,11 @@ test('/asf-version.json bez zmian', async () => {
   });
 });
 
-test('inne ścieżki zwracają text/plain jak dotychczas', async () => {
+test('nieznana ścieżka zwraca 404 text/plain bez numeru commita', async () => {
   await withServer('abc123', async (base) => {
-    const res = await fetch(`${base}/cokolwiek`);
-    assert.strictEqual(res.status, 200);
+    const res = await fetch(`${base}/nie-ma-takiej`);
+    assert.strictEqual(res.status, 404);
     assert.strictEqual(res.headers.get('content-type'), 'text/plain; charset=utf-8');
-    assert.strictEqual(await res.text(), 'ASF E9 test app, commit abc123\n');
+    assert.strictEqual(await res.text(), 'Not Found');
   });
 });
