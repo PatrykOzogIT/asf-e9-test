@@ -1,0 +1,221 @@
+# Workflow wdrożeniowy platformy (ADR 0022). Plik jest generowany z szablonu platformy — własne zmiany zostaną nadpisane przy ponownej instalacji.
+# Kontrakt: uruchamiany wyłącznie przez platformę (`workflow_dispatch`); wynik to artefakt `asf-deploy-result` z plikiem `asf-deploy-result.json`.
+# Aplikacja ma wystawiać punkt wersji pod /asf-version.json (JSON z polem `commit`, opcjonalnie `digest`) — po wdrożeniu platforma sprawdza, że działa właśnie ten commit.
+name: Deploy
+run-name: Deploy ${{ inputs.environment }} #${{ inputs.deployment_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_id:
+        description: Identyfikator wdrożenia w platformie
+        required: true
+        type: string
+      commit:
+        description: Dokładny commit do wdrożenia (SHA-1, 40 znaków)
+        required: true
+        type: string
+      environment:
+        description: Nazwa środowiska GitHub (staging albo produkcyjne)
+        required: true
+        type: string
+      kind:
+        description: DEPLOY albo ROLLBACK
+        required: true
+        type: string
+      image_digest:
+        description: Digest obrazu do promocji (produkcja i rollback)
+        required: false
+        type: string
+        default: ''
+      expires:
+        description: Termin ważności podpisanego zlecenia (sekundy epoch; produkcja)
+        required: false
+        type: string
+        default: ''
+      signature:
+        description: Podpis zlecenia platformy (base64; produkcja)
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: asf-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ inputs.environment }}
+    env:
+      IN_DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+      IN_COMMIT: ${{ inputs.commit }}
+      IN_ENVIRONMENT: ${{ inputs.environment }}
+      IN_KIND: ${{ inputs.kind }}
+      IN_IMAGE_DIGEST: ${{ inputs.image_digest }}
+      IN_EXPIRES: ${{ inputs.expires }}
+      IN_SIGNATURE: ${{ inputs.signature }}
+      ASF_STAGING_ENV: 'staging'
+      ASF_PRODUCTION_ENV: 'production'
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$IN_ENVIRONMENT" != "$ASF_STAGING_ENV" && "$IN_ENVIRONMENT" != "$ASF_PRODUCTION_ENV" ]]; then
+            echo "::error::Unknown environment"; exit 1
+          fi
+          [[ "$IN_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid commit"; exit 1; }
+          [[ "$IN_DEPLOYMENT_ID" =~ ^[1-9][0-9]{0,18}$ ]] || { echo "::error::Invalid deployment id"; exit 1; }
+          [[ "$IN_KIND" == "DEPLOY" || "$IN_KIND" == "ROLLBACK" ]] || { echo "::error::Invalid kind"; exit 1; }
+          if [[ "$IN_ENVIRONMENT" == "$ASF_PRODUCTION_ENV" ]]; then
+            echo "ASF_IS_PROD=true" >> "$GITHUB_ENV"
+          else
+            [[ "$IN_KIND" == "DEPLOY" ]] || { echo "::error::Rollback is production only"; exit 1; }
+            echo "ASF_IS_PROD=false" >> "$GITHUB_ENV"
+          fi
+          echo "ASF_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Verify signed production order
+        if: ${{ env.ASF_IS_PROD == 'true' }}
+        shell: bash
+        env:
+          ASF_PUBKEY: ${{ vars.ASF_DEPLOY_PUBKEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ASF_PUBKEY" ]] || { echo "::error::Missing ASF_DEPLOY_PUBKEY variable in the production environment"; exit 1; }
+          [[ -n "$IN_SIGNATURE" ]] || { echo "::error::Production deployment requires a signed order"; exit 1; }
+          [[ "$IN_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Invalid image digest"; exit 1; }
+          [[ "$IN_EXPIRES" =~ ^[0-9]{1,12}$ ]] || { echo "::error::Invalid expiry"; exit 1; }
+          if (( IN_EXPIRES <= $(date +%s) )); then echo "::error::Signed order expired"; exit 1; fi
+          work="$(mktemp -d)"
+          printf 'asf-deploy-v1\nrepo=%s\nenvironment=%s\ndeployment=%s\nkind=%s\ncommit=%s\ndigest=%s\nexpires=%s\n' \
+            "${GITHUB_REPOSITORY,,}" "$IN_ENVIRONMENT" "$IN_DEPLOYMENT_ID" "$IN_KIND" "$IN_COMMIT" "$IN_IMAGE_DIGEST" "$IN_EXPIRES" > "$work/order.txt"
+          printf '%s' "$ASF_PUBKEY" | base64 -d > "$work/pub.der"
+          openssl pkey -pubin -inform DER -in "$work/pub.der" -out "$work/pub.pem"
+          printf '%s' "$IN_SIGNATURE" | base64 -d > "$work/sig.bin"
+          if ! openssl pkeyutl -verify -pubin -inkey "$work/pub.pem" -rawin -in "$work/order.txt" -sigfile "$work/sig.bin"; then
+            echo "::error::Signature verification failed"; exit 1
+          fi
+
+      - name: Check out the exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm checked-out commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$IN_COMMIT" ]] || { echo "::error::Checked-out commit differs from the order"; exit 1; }
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image (staging)
+        if: ${{ env.ASF_IS_PROD != 'true' }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.ASF_IMAGE }}:sha-${{ inputs.commit }}
+          # Commit dostępny dla aplikacji w czasie budowy (punkt wersji): w Dockerfile `ARG COMMIT` + `ENV APP_COMMIT=$COMMIT`.
+          build-args: |
+            COMMIT=${{ inputs.commit }}
+
+      - name: Resolve image digest
+        shell: bash
+        env:
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$ASF_IS_PROD" == "true" ]]; then
+            DIGEST="$IN_IMAGE_DIGEST"
+            docker buildx imagetools inspect "${ASF_IMAGE}@${DIGEST}" > /dev/null
+          else
+            DIGEST="$BUILT_DIGEST"
+          fi
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Image digest not available"; exit 1; }
+          echo "ASF_DIGEST=$DIGEST" >> "$GITHUB_ENV"
+          echo "ASF_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      # Render: obraz z GHCR wdrażany deploy hookiem z `imgURL=<obraz>@<digest>`. Sekrety w GitHub Environment (nie w repozytorium):
+      #   RENDER_DEPLOY_HOOK_URL — adres deploy hooka usługi Render (zawiera klucz),
+      #   ASF_BACKUP_COMMAND (zmienna lub sekret) — polecenie zrzutu bazy wykonywane na runnerze (np. pg_dump z DATABASE_URL w sekrecie środowiska),
+      #   ASF_MIGRATE_COMMAND (zmienna) — migracje (opcjonalnie); ASF_NO_DATABASE=true dla aplikacji bez bazy.
+      - name: Back up the database before migrations
+        if: ${{ inputs.kind == 'DEPLOY' }}
+        shell: bash
+        env:
+          ASF_BACKUP_COMMAND: ${{ secrets.ASF_BACKUP_COMMAND || vars.ASF_BACKUP_COMMAND }}
+          ASF_NO_DATABASE: ${{ vars.ASF_NO_DATABASE }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ASF_BACKUP_COMMAND" ]]; then
+            bash -c "$ASF_BACKUP_COMMAND"
+          elif [[ "$ASF_NO_DATABASE" == "true" ]]; then
+            echo "No database configured (ASF_NO_DATABASE=true)"
+          elif [[ "$ASF_IS_PROD" == "true" ]]; then
+            echo "::error::Production deployment requires ASF_BACKUP_COMMAND (or ASF_NO_DATABASE=true)"; exit 1
+          else
+            echo "::warning::No backup command configured for this environment"
+          fi
+
+      - name: Run migrations
+        if: ${{ inputs.kind == 'DEPLOY' }}
+        shell: bash
+        env:
+          ASF_MIGRATE_COMMAND: ${{ vars.ASF_MIGRATE_COMMAND }}
+          ASF_NO_DATABASE: ${{ vars.ASF_NO_DATABASE }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ASF_MIGRATE_COMMAND" ]]; then
+            bash -c "$ASF_MIGRATE_COMMAND"
+            echo "ASF_MIGRATIONS=RAN" >> "$GITHUB_ENV"
+          elif [[ "$ASF_NO_DATABASE" == "true" ]]; then
+            echo "ASF_MIGRATIONS=NONE" >> "$GITHUB_ENV"
+          else
+            echo "ASF_MIGRATIONS=UNKNOWN" >> "$GITHUB_ENV"
+          fi
+
+      - name: Deploy to Render
+        shell: bash
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          set -euo pipefail
+          [[ -n "$RENDER_DEPLOY_HOOK_URL" ]] || { echo "::error::Missing RENDER_DEPLOY_HOOK_URL secret"; exit 1; }
+          if [[ "$IN_KIND" == "ROLLBACK" ]]; then echo "ASF_MIGRATIONS=NONE" >> "$GITHUB_ENV"; fi
+          curl --fail --silent --show-error --get --max-time 60 --data-urlencode "imgURL=${ASF_IMAGE}@${ASF_DIGEST}" "$RENDER_DEPLOY_HOOK_URL" > /dev/null
+
+      - name: Write deployment result
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg id "$IN_DEPLOYMENT_ID" --arg commit "$IN_COMMIT" --arg digest "$ASF_DIGEST" --arg env "$IN_ENVIRONMENT" \
+            --arg kind "$IN_KIND" --arg migrations "${ASF_MIGRATIONS:-UNKNOWN}" --arg started "$ASF_STARTED_AT" --arg finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{schema: 1, deploymentId: $id, commit: $commit, imageDigest: $digest, environment: $env, kind: $kind, migrations: $migrations, startedAt: $started, finishedAt: $finished}' \
+            > asf-deploy-result.json
+          cat asf-deploy-result.json
+
+      - name: Upload deployment result
+        uses: actions/upload-artifact@v4
+        with:
+          name: asf-deploy-result
+          path: asf-deploy-result.json
+          if-no-files-found: error
