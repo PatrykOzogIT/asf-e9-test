@@ -20,7 +20,10 @@ function createServer(commitValue = commit) {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify({ commit: commitValue }));
     }
-    if (req.url === '/health') { res.writeHead(200); return res.end('ok'); }
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ status: 'ok', commit: commitValue }));
+    }
     if (req.url.split('?')[0] === '/') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(renderHome(commitValue));
