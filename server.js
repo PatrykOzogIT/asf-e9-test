@@ -25,8 +25,8 @@ function createServer(commitValue = commit) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(renderHome(commitValue));
     }
-    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end(`ASF E9 test app, commit ${commitValue}\n`);
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
   });
 }
 
