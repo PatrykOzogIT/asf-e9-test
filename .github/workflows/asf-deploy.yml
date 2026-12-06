@@ -2,7 +2,7 @@
 # Kontrakt: uruchamiany wyłącznie przez platformę (`workflow_dispatch`); wynik to artefakt `asf-deploy-result` z plikiem `asf-deploy-result.json`.
 # Aplikacja ma wystawiać punkt wersji pod /asf-version.json (JSON z polem `commit`, opcjonalnie `digest`) — po wdrożeniu platforma sprawdza, że działa właśnie ten commit.
 name: Deploy
-run-name: Deploy ${{ inputs.environment }} #${{ inputs.deployment_id }}
+run-name: "Deploy ${{ inputs.environment }} #${{ inputs.deployment_id }}"
 
 on:
   workflow_dispatch:
